@@ -1,0 +1,158 @@
+/**
+ * Tasarım Arabam — Görev hatırlatıcı (GitHub Actions ile ücretsiz çalışır)
+ *
+ * Her 5 dakikada bir GitHub tarafından çalıştırılır:
+ *   - Zamanı gelmiş ve tamamlanmamış görevleri, görevin verildiği kişinin telefonlarına bildirir;
+ *     "tamamlandı" denene kadar görevdeki aralıkta (varsayılan 60 dk) tekrar eder.
+ *   - Personel bir görevi tamamlayınca görevi veren kişiye bir kez haber verir.
+ *   - Türkiye saatiyle 09:00'dan sonraki ilk çalışmada günlük görev özetini gönderir (günde bir kez).
+ *
+ * Gerekli GitHub secret: FIREBASE_SERVICE_ACCOUNT (Firebase › Proje ayarları › Hizmet hesapları › Yeni özel anahtar oluştur, JSON'un tamamı)
+ */
+const admin = require('firebase-admin')
+
+const hesap = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT || '{}')
+if (!hesap.project_id) { console.error('FIREBASE_SERVICE_ACCOUNT secret eksik'); process.exit(1) }
+admin.initializeApp({ credential: admin.credential.cert(hesap) })
+const db = admin.firestore()
+const logger = { info: console.log }
+const KOK = 'isletmeler/tasarim-arabam'
+const ADRES = 'https://tasarim-arabam-panel.web.app/gorevler/'
+
+async function gorevleriOku() {
+  const ana = await db.doc(`${KOK}/veri/gorevler`).get()
+  const v = ana.data()
+  if (!v || v.silindi) return []
+  let json = v.json
+  if (typeof json !== 'string') {
+    json = ''
+    for (let i = 0; i < Number(v.parca || 0); i++) {
+      const p = (await db.doc(`${KOK}/parcalar/gorevler__${i}`).get()).data()
+      if (!p || p.surum !== v.surum) throw new Error('parça uyuşmadı')
+      json += p.json
+    }
+  }
+  try { const l = JSON.parse(json); return Array.isArray(l) ? l : [] } catch { return [] }
+}
+
+async function tokenlariOku() {
+  const t = (await db.doc(`${KOK}/meta/bildirim`).get()).data()?.tokenlar || {}
+  const kisiye = new Map()
+  Object.entries(t).forEach(([anahtar, x]) => {
+    if (!x || x.silindi || !x.token || !x.kullaniciId) return
+    if (!kisiye.has(x.kullaniciId)) kisiye.set(x.kullaniciId, [])
+    kisiye.get(x.kullaniciId).push({ anahtar, token: x.token })
+  })
+  return kisiye
+}
+
+const saatYaz = (ms) => new Date(ms).toLocaleString('tr-TR', { timeZone: 'Europe/Istanbul', weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+
+/** Bir kişinin tüm telefonlarına gönderir; geçersiz adresleri temizler */
+async function gonder(tokenlar, veri, gecersizler) {
+  if (!tokenlar?.length) return 0
+  const r = await admin.messaging().sendEachForMulticast({
+    tokens: tokenlar.map((t) => t.token),
+    data: Object.fromEntries(Object.entries(veri).map(([k, v]) => [k, String(v ?? '')])),
+    webpush: { headers: { Urgency: 'high', TTL: '3600' } }
+  })
+  r.responses.forEach((x, i) => {
+    const kod = x.error?.code || ''
+    if (kod.includes('registration-token-not-registered') || kod.includes('invalid-registration-token') || kod.includes('invalid-argument')) gecersizler.add(tokenlar[i].anahtar)
+  })
+  return r.successCount
+}
+
+async function gecersizleriSil(gecersizler) {
+  if (!gecersizler.size) return
+  const guncelleme = {}
+  gecersizler.forEach((a) => { guncelleme[`tokenlar.${a}`] = admin.firestore.FieldValue.delete() })
+  await db.doc(`${KOK}/meta/bildirim`).update(guncelleme).catch(() => undefined)
+}
+
+
+async function hatirlat() {
+  const simdi = Date.now()
+  const [gorevler, kisiye] = await Promise.all([gorevleriOku(), tokenlariOku()])
+  const durumRef = db.doc(`${KOK}/meta/hatirlatma`)
+  const durum = (await durumRef.get()).data() || {}
+  const son = durum.son || {}
+  const tamamBildirildi = durum.tamamBildirildi || {}
+  const gecersizler = new Set()
+  let gonderilen = 0
+
+  for (const g of gorevler) {
+    if (!g || !g.id) continue
+    if (g.durum === 'bekliyor' && Number(g.zaman) <= simdi) {
+      const aralik = Math.max(15, Number(g.tekrarDk) || 60) * 60 * 1000
+      const sonGonderim = Number(son[g.id] || 0)
+      if (sonGonderim >= g.zaman && simdi - sonGonderim < aralik - 60 * 1000) continue
+      const tekrar = sonGonderim >= g.zaman
+      gonderilen += await gonder(kisiye.get(g.atananId), {
+        baslik: (g.oncelik === 'acil' ? '🔴 ' : '⏰ ') + g.baslik,
+        govde: (tekrar ? 'Hâlâ bekliyor — tamamladıysanız uygulamada işaretleyin. ' : '') + (g.aciklama || `${g.olusturanAd || ''} verdi · ${saatYaz(g.zaman)}`),
+        tag: 'gorev-' + g.id,
+        link: ADRES
+      }, gecersizler)
+      son[g.id] = simdi
+    }
+    // Başkasına verilen görev tamamlanınca veren kişiye haber
+    if (g.durum === 'tamamlandi' && g.olusturanId && g.olusturanId !== g.atananId && !tamamBildirildi[g.id] && Number(g.tamamlanma || 0) > simdi - 24 * 3600e3) {
+      gonderilen += await gonder(kisiye.get(g.olusturanId), {
+        baslik: `✅ ${g.tamamlayanAd || g.atananAd} tamamladı`,
+        govde: g.baslik,
+        tag: 'tamam-' + g.id,
+        link: ADRES
+      }, gecersizler)
+      tamamBildirildi[g.id] = simdi
+    }
+  }
+
+  // Durum belgesini küçük tut: artık olmayan görevlerin kayıtlarını at
+  const varolan = new Set(gorevler.map((g) => g.id))
+  Object.keys(son).forEach((id) => { if (!varolan.has(id)) delete son[id] })
+  Object.keys(tamamBildirildi).forEach((id) => { if (!varolan.has(id)) delete tamamBildirildi[id] })
+  await durumRef.set({ son, tamamBildirildi, sonCalisma: simdi })
+  await gecersizleriSil(gecersizler)
+  if (gonderilen) logger.info(`${gonderilen} hatırlatma gönderildi`)
+}
+
+async function gunlukOzet() {
+  const simdi = Date.now()
+  const [gorevler, kisiye] = await Promise.all([gorevleriOku(), tokenlariOku()])
+  const gunSonu = simdi + 15 * 3600e3
+  const gecersizler = new Set()
+  for (const [kisiId, tokenlar] of kisiye) {
+    const benim = gorevler.filter((g) => g.atananId === kisiId && g.durum === 'bekliyor')
+    const geciken = benim.filter((g) => g.zaman <= simdi)
+    const bugun = benim.filter((g) => g.zaman > simdi && g.zaman <= gunSonu)
+    if (!geciken.length && !bugun.length) continue
+    const ilkler = [...geciken, ...bugun].slice(0, 3).map((g) => '• ' + g.baslik).join('\n')
+    await gonder(tokenlar, {
+      baslik: `☀️ Bugün ${bugun.length} görev${geciken.length ? `, ${geciken.length} geciken` : ''}`,
+      govde: ilkler,
+      tag: 'gunluk-ozet',
+      link: ADRES
+    }, gecersizler)
+  }
+  await gecersizleriSil(gecersizler)
+}
+
+/** Türkiye saati */
+function istanbul() {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Istanbul', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hour12: false })
+    .formatToParts(new Date()).map((x) => [x.type, x.value]))
+  return { gun: `${p.year}-${p.month}-${p.day}`, saat: Number(p.hour) % 24 }
+}
+
+async function main() {
+  await hatirlat()
+  const t = istanbul()
+  if (t.saat >= 9 && t.saat < 12) {
+    const ref = db.doc(`${KOK}/meta/gunluk-ozet`)
+    const son = (await ref.get()).data()?.gun
+    if (son !== t.gun) { await gunlukOzet(); await ref.set({ gun: t.gun, zaman: Date.now() }); console.log('Günlük özet gönderildi') }
+  }
+}
+
+main().then(() => process.exit(0)).catch((e) => { console.error(e); process.exit(1) })
