@@ -1,0 +1,38 @@
+# Tasarım Arabam — görev hatırlatıcı
+# Her 5 dakikada bir zamanı gelen görevleri telefonlara bildirim olarak gönderir.
+# (GitHub zamanlanmış işleri birkaç dakika gecikmeyle başlatabilir.)
+name: Görev hatırlatıcı
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch: {}
+
+concurrency:
+  group: hatirlatici
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  hatirlat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: hatirlatici
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Bağımlılıklar (önbellekten)
+        uses: actions/cache@v4
+        with:
+          path: hatirlatici/node_modules
+          key: hatirlatici-${{ hashFiles('hatirlatici/package.json') }}
+      - run: npm install --omit=dev --no-audit --no-fund --prefix hatirlatici
+      - name: Hatırlatmaları gönder
+        run: node hatirlatici/calistir.js
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
