@@ -1,0 +1,9 @@
+{
+  "name": "tasarim-arabam-hatirlatici",
+  "private": true,
+  "description": "Görev hatırlatıcı — GitHub Actions ile 5 dakikada bir çalışır",
+  "main": "calistir.js",
+  "dependencies": {
+    "firebase-admin": "^13.0.0"
+  }
+}
