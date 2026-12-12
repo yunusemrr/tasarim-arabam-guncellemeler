@@ -6,8 +6,10 @@
  *     "tamamlandı" denene kadar görevdeki aralıkta (varsayılan 60 dk) tekrar eder.
  *   - Personel bir görevi tamamlayınca görevi veren kişiye bir kez haber verir.
  *   - Türkiye saatiyle 09:00'dan sonraki ilk çalışmada günlük görev özetini gönderir (günde bir kez).
+ *   - Türkiye saatiyle 09:30'dan sonra dünün Meta reklam raporunu hazırlar (günde bir kez; bkz. meta-rapor.js).
  *
  * Gerekli GitHub secret: FIREBASE_SERVICE_ACCOUNT (Firebase › Proje ayarları › Hizmet hesapları › Yeni özel anahtar oluştur, JSON'un tamamı)
+ * Meta raporu için: META_TOKEN
  */
 const admin = require('firebase-admin')
 
@@ -19,21 +21,24 @@ const logger = { info: console.log }
 const KOK = 'isletmeler/tasarim-arabam'
 const ADRES = 'https://tasarim-arabam-panel.web.app/gorevler/'
 
-async function gorevleriOku() {
-  const ana = await db.doc(`${KOK}/veri/gorevler`).get()
+/** Uygulamanın buluttaki bir veri listesini okur (büyük veriler parçalara bölünmüş olabilir) */
+async function listeOku(anahtar) {
+  const ana = await db.doc(`${KOK}/veri/${anahtar}`).get()
   const v = ana.data()
   if (!v || v.silindi) return []
   let json = v.json
   if (typeof json !== 'string') {
     json = ''
     for (let i = 0; i < Number(v.parca || 0); i++) {
-      const p = (await db.doc(`${KOK}/parcalar/gorevler__${i}`).get()).data()
+      const p = (await db.doc(`${KOK}/parcalar/${anahtar}__${i}`).get()).data()
       if (!p || p.surum !== v.surum) throw new Error('parça uyuşmadı')
       json += p.json
     }
   }
   try { const l = JSON.parse(json); return Array.isArray(l) ? l : [] } catch { return [] }
 }
+const gorevleriOku = () => listeOku('gorevler')
+const kullanicilariOku = () => listeOku('kullanicilar')
 
 async function tokenlariOku() {
   const t = (await db.doc(`${KOK}/meta/bildirim`).get()).data()?.tokenlar || {}
@@ -140,13 +145,33 @@ async function gunlukOzet() {
 
 /** Türkiye saati */
 function istanbul() {
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Istanbul', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hour12: false })
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Istanbul', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
     .formatToParts(new Date()).map((x) => [x.type, x.value]))
-  return { gun: `${p.year}-${p.month}-${p.day}`, saat: Number(p.hour) % 24 }
+  return { gun: `${p.year}-${p.month}-${p.day}`, saat: Number(p.hour) % 24, dakika: Number(p.minute) }
+}
+
+/** 09:30'dan sonra günde bir kez dünün Meta raporu; hata olursa 30 dakikada bir, en fazla 6 kez dener */
+async function metaRaporu(t) {
+  if (!process.env.META_TOKEN) return
+  if (t.saat * 60 + t.dakika < 9 * 60 + 30) return
+  const ref = db.doc(`${KOK}/meta/meta-rapor-durum`)
+  const d = (await ref.get()).data() || {}
+  if (d.gun === t.gun && (d.tamam || Number(d.deneme || 0) >= 6 || Date.now() - Number(d.sonDeneme || 0) < 30 * 60e3)) return
+  const deneme = d.gun === t.gun ? Number(d.deneme || 0) + 1 : 1
+  const { metaRaporuOlustur, gunKaydir } = require('./meta-rapor')
+  try {
+    const sonuc = await metaRaporuOlustur({ db, KOK, dun: gunKaydir(t.gun, -1), tokenlariOku, kullanicilariOku, gonder, gecersizleriSil })
+    await ref.set({ gun: t.gun, tamam: true, deneme, sonDeneme: Date.now(), sonuc })
+    console.log('Meta raporu hazır:', JSON.stringify(sonuc))
+  } catch (e) {
+    await ref.set({ gun: t.gun, tamam: false, deneme, sonDeneme: Date.now(), hata: String(e.message || e).slice(0, 500) })
+    console.error('Meta raporu hazırlanamadı:', e.message || e)
+  }
 }
 
 async function main() {
   await hatirlat()
+  await metaRaporu(istanbul()).catch((e) => console.error('Meta raporu:', e))
   const t = istanbul()
   if (t.saat >= 9 && t.saat < 12) {
     const ref = db.doc(`${KOK}/meta/gunluk-ozet`)
