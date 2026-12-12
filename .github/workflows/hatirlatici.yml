@@ -1,5 +1,6 @@
 # Tasarım Arabam — görev hatırlatıcı
 # Her 5 dakikada bir zamanı gelen görevleri telefonlara bildirim olarak gönderir.
+# Sabah 09:30'dan sonra günde bir kez dünün Meta reklam raporunu hazırlar.
 # (GitHub zamanlanmış işleri birkaç dakika gecikmeyle başlatabilir.)
 name: Görev hatırlatıcı
 
@@ -36,3 +37,5 @@ jobs:
         run: node hatirlatici/calistir.js
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          META_TOKEN: ${{ secrets.META_TOKEN }}
+          META_HESAP: ${{ vars.META_HESAP }}
