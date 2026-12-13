@@ -10,6 +10,7 @@
  *
  * Gerekli GitHub secret: FIREBASE_SERVICE_ACCOUNT (Firebase › Proje ayarları › Hizmet hesapları › Yeni özel anahtar oluştur, JSON'un tamamı)
  * Meta raporu için: META_TOKEN
+ * Siparişleri sunucuda yenilemek için: hatirlatici/siparis-ayar.json içindeki "mod" (kapali / deneme / acik) — bkz. siparis-cek.js
  */
 const admin = require('firebase-admin')
 
@@ -169,8 +170,22 @@ async function metaRaporu(t) {
   }
 }
 
+/** Trendyol ve ikas siparişlerini 15 dakikada bir buluta çeker (bilgisayar kapalıyken de) */
+async function siparisler() {
+  let mod = String(process.env.SIPARIS_SUNUCU || '').trim().toLowerCase()
+  if (!mod) { try { mod = String(require('./siparis-ayar.json').mod || '').trim().toLowerCase() } catch { mod = '' } }
+  if (mod !== 'deneme' && mod !== 'acik') return
+  const { siparisleriYenile } = require('./siparis-cek')
+  const o = await siparisleriYenile({ db, KOK, FieldValue: admin.firestore.FieldValue, mod })
+  if (o.atlandi) return
+  // Depo herkese açık: kayda yalnızca sayılar yazılır
+  console.log(`Siparişler (${o.mod}): Trendyol ${o.trendyolYeni} yeni / ${o.trendyolToplam} toplam, ${o.trendyolAcik} açık; ikas ${o.ikasYeni} yeni / ${o.ikasToplam} toplam`)
+  o.hatalar.forEach((h) => console.error('Sipariş hatası:', h))
+}
+
 async function main() {
   await hatirlat()
+  await siparisler().catch((e) => console.error('Siparişler:', e.message || e))
   await metaRaporu(istanbul()).catch((e) => console.error('Meta raporu:', e))
   const t = istanbul()
   if (t.saat >= 9 && t.saat < 12) {
