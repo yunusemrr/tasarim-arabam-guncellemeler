@@ -170,22 +170,45 @@ async function metaRaporu(t) {
   }
 }
 
-/** Trendyol ve ikas siparişlerini 15 dakikada bir buluta çeker (bilgisayar kapalıyken de) */
+const BASLANGIC = Date.now()
+const bekle = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)))
+
+/**
+ * Trendyol ve ikas siparişlerini buluta çeker (bilgisayar kapalıyken de).
+ * Açık modda iş boyunca dakikada bir tur atar; iş 5 dakikada bir yeniden başladığı için
+ * telefondaki liste yaklaşık 1 dakika içinde güncel kalır. İşin 5 dakikalık süre sınırına
+ * takılmamak için turlar işin başından itibaren en fazla ~4 dakika sürer.
+ */
 async function siparisler() {
   let mod = String(process.env.SIPARIS_SUNUCU || '').trim().toLowerCase()
   if (!mod) { try { mod = String(require('./siparis-ayar.json').mod || '').trim().toLowerCase() } catch { mod = '' } }
   if (mod !== 'deneme' && mod !== 'acik') return
   const { siparisleriYenile } = require('./siparis-cek')
-  const o = await siparisleriYenile({ db, KOK, FieldValue: admin.firestore.FieldValue, mod })
-  if (o.atlandi) return
-  // Depo herkese açık: kayda yalnızca sayılar yazılır
-  console.log(`Siparişler (${o.mod}): Trendyol ${o.trendyolYeni} yeni / ${o.trendyolToplam} toplam, ${o.trendyolAcik} açık; ikas ${o.ikasYeni} yeni / ${o.ikasToplam} toplam`)
-  o.hatalar.forEach((h) => console.error('Sipariş hatası:', h))
+  const bitis = BASLANGIC + 4 * 60e3
+  const onbellek = {}
+  let tur = 0, yazilan = 0
+  const hatalar = new Set()
+  for (;;) {
+    const turBasi = Date.now()
+    const o = await siparisleriYenile({ db, KOK, FieldValue: admin.firestore.FieldValue, mod, onbellek, hizli: tur > 0 })
+      .catch((e) => ({ hatalar: [String(e.message || e)] , trendyolYeni: 0, ikasYeni: 0 }))
+    if (o.atlandi) return
+    tur += 1
+    yazilan += o.yazilan || 0
+    // Depo herkese açık: kayda yalnızca sayılar yazılır
+    if (tur === 1) console.log(`Siparişler (${o.mod}): Trendyol ${o.trendyolYeni} yeni / ${o.trendyolToplam} toplam, ${o.trendyolAcik} açık; ikas ${o.ikasYeni} yeni / ${o.ikasToplam} toplam`)
+    else if (o.trendyolYeni || o.ikasYeni) console.log(`Siparişler tur ${tur}: Trendyol ${o.trendyolYeni} yeni, ikas ${o.ikasYeni} yeni`)
+    ;(o.hatalar || []).forEach((h) => { if (!hatalar.has(h)) { hatalar.add(h); console.error('Sipariş hatası:', h) } })
+    if (mod !== 'acik') return
+    const sonraki = turBasi + 60e3
+    if (sonraki + 30e3 > bitis) break
+    await bekle(sonraki - Date.now())
+  }
+  console.log(`Siparişler: ${tur} tur, ${yazilan} kez buluta yazıldı`)
 }
 
 async function main() {
   await hatirlat()
-  await siparisler().catch((e) => console.error('Siparişler:', e.message || e))
   await metaRaporu(istanbul()).catch((e) => console.error('Meta raporu:', e))
   const t = istanbul()
   if (t.saat >= 9 && t.saat < 12) {
@@ -193,6 +216,8 @@ async function main() {
     const son = (await ref.get()).data()?.gun
     if (son !== t.gun) { await gunlukOzet(); await ref.set({ gun: t.gun, zaman: Date.now() }); console.log('Günlük özet gönderildi') }
   }
+  // En sonda: açık modda işin kalan süresi boyunca dakikada bir sipariş çeker
+  await siparisler().catch((e) => console.error('Siparişler:', e.message || e))
 }
 
 main().then(() => process.exit(0)).catch((e) => { console.error(e); process.exit(1) })

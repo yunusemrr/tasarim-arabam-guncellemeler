@@ -1,8 +1,10 @@
 /**
  * Tasarım Arabam — Siparişleri sunucuda yenileme (bilgisayardan bağımsız)
  *
- * Görev hatırlatıcısıyla aynı GitHub işinde çalışır. İş her 5 dakikada bir başlar,
- * siparişler ise en az 14 dakikada bir (pratikte 15 dakikada bir) çekilir.
+ * Görev hatırlatıcısıyla aynı GitHub işinde çalışır. İş her 5 dakikada bir başlar; açık modda
+ * iş içinde dakikada bir sipariş çekilir (calistir.js döngüsü), böylece liste neredeyse anlık kalır.
+ * İşin ilk turunda ikas listesinin tamamı çekilir; sonraki turlarda yalnızca en yeni 100 sipariş
+ * çekilip listeye işlenir. Değişiklik yoksa buluta hiç dokunulmaz (ücretsiz kota için).
  *
  * Ne yapar:
  *   - Trendyol: masaüstü programın yaptığı gibi her mağazanın son 2 günde güncellenen paketlerini çeker,
@@ -23,7 +25,7 @@
  */
 const https = require('https')
 
-const ARALIK_MS = 14 * 60 * 1000
+const ARALIK_MS = 45 * 1000 // aynı anda iki iş çalışmasın diye
 const PARCA = 250_000 // masaüstüyle aynı: Firestore belge sınırı 1 MB
 const SAKLA_GUN = 60
 const CIHAZ = { cihaz: 'sunucu-github', cihazAdi: 'Sunucu (GitHub)' }
@@ -190,7 +192,7 @@ function ikasSadelestir(o) {
   return kayit
 }
 
-async function ikasCek({ clientId, clientSecret }, http) {
+async function ikasCek({ clientId, clientSecret }, http, sayfaSiniri = 20) {
   const t = await http({
     host: 'api.myikas.com', path: '/api/admin/oauth/token', method: 'POST', form: true,
     body: { grant_type: 'client_credentials', client_id: clientId, client_secret: clientSecret }
@@ -199,7 +201,7 @@ async function ikasCek({ clientId, clientSecret }, http) {
   const token = t.data.access_token
   const sayfalar = async (query) => {
     const orders = []
-    for (let page = 1; page <= 20; page += 1) {
+    for (let page = 1; page <= sayfaSiniri; page += 1) {
       const r = await http({
         host: 'api.myikas.com', path: '/api/v2/admin/graphql', method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
@@ -220,6 +222,18 @@ async function ikasCek({ clientId, clientSecret }, http) {
   const s = await sayfalar(IKAS_SADE)
   if (!s.ok) throw new Error(s.error)
   return s.orders
+}
+
+const zamanSayi = (x) => (typeof x === 'number' ? x : Date.parse(x) || 0)
+
+/** Hızlı turda gelen en yeni siparişleri mevcut listeye işler (aynı id'yi günceller, yeniyi ekler) */
+function ikasBirlestir(mevcut, yeni) {
+  const harita = new Map()
+  mevcut.forEach((o) => harita.set(o.id, o))
+  yeni.forEach((o) => harita.set(o.id, o))
+  return [...harita.values()]
+    .sort((a, b) => zamanSayi(b.orderedAt) - zamanSayi(a.orderedAt))
+    .slice(0, Math.max(mevcut.length, 2000))
 }
 
 // ---------- Bulut (masaüstü: src/bulut/senkron.ts ile aynı belge biçimi) ----------
@@ -282,22 +296,29 @@ const ACIK_TRENDYOL = ['Created', 'Picking', 'Invoiced']
  * @param {object} o
  * @param {'deneme'|'acik'} o.mod
  * @param {Function} [o.http] testler için
+ * @param {object} [o.onbellek] aynı iş içindeki turlar arasında paylaşılan bellek
+ * @param {boolean} [o.hizli] ilk turdan sonraki turlar: ayarlar bellekten, ikas yalnız ilk sayfa
  */
-async function siparisleriYenile({ db, KOK, FieldValue, mod, http = istekAt, simdi = Date.now(), beklemeMs }) {
+async function siparisleriYenile({ db, KOK, FieldValue, mod, http = istekAt, simdi = Date.now(), beklemeMs, onbellek = {}, hizli = false }) {
   if (mod !== 'deneme' && mod !== 'acik') return { atlandi: 'kapalı' }
   const durumRef = db.doc(`${KOK}/meta/siparis-sunucu`)
-  const durum = (await durumRef.get()).data() || {}
-  if (simdi - Number(durum.sonCalisma || 0) < ARALIK_MS) return { atlandi: 'erken' }
+  if (!hizli) {
+    const durum = (await durumRef.get()).data() || {}
+    if (simdi - Number(durum.sonCalisma || 0) < ARALIK_MS) return { atlandi: 'erken' }
+  }
 
   const b = bulut(db, KOK, FieldValue)
-  const ozet = { mod, trendyolYeni: 0, trendyolToplam: 0, trendyolAcik: 0, ikasYeni: 0, ikasToplam: 0, hatalar: [] }
+  const ozet = { mod, trendyolYeni: 0, trendyolToplam: 0, trendyolAcik: 0, ikasYeni: 0, ikasToplam: 0, yazilan: 0, hatalar: [] }
 
-  // Mağaza bilgileri (masaüstü: App.tsx — liste boşsa tek "Ana mağaza")
-  const liste = await b.degerOku('trendyol-magazalari', [])
-  const tekil = await b.degerOku('trendyol-ayar', {})
-  const magazalar = (Array.isArray(liste) && liste.length ? liste : [{ ...tekil, id: 'trendyol-ana', magazaAdi: 'Ana mağaza' }])
-    .filter((m) => m && m.sellerId && m.apiKey && m.apiSecret)
-  const ikasAyar = await b.degerOku('ikas-ayar', {})
+  // Mağaza bilgileri (masaüstü: App.tsx — liste boşsa tek "Ana mağaza"); işin ilk turunda okunur
+  if (!hizli || !onbellek.ayar) {
+    const liste = await b.degerOku('trendyol-magazalari', [])
+    const tekil = await b.degerOku('trendyol-ayar', {})
+    const magazalar = (Array.isArray(liste) && liste.length ? liste : [{ ...tekil, id: 'trendyol-ana', magazaAdi: 'Ana mağaza' }])
+      .filter((m) => m && m.sellerId && m.apiKey && m.apiSecret)
+    onbellek.ayar = { magazalar, ikasAyar: await b.degerOku('ikas-ayar', {}) }
+  }
+  const { magazalar, ikasAyar } = onbellek.ayar
 
   // 1) Trendyol
   const gelenler = []
@@ -314,8 +335,16 @@ async function siparisleriYenile({ db, KOK, FieldValue, mod, http = istekAt, sim
       const eskiler = new Set((Array.isArray(eskiListe) ? eskiListe : []).map((s) => s.paketId))
       return gelenler.filter((s) => !eskiler.has(s.paketId) && !['Cancelled', 'UnSupplied'].includes(s.statu)).length
     }
-    if (mod === 'acik') {
+    const bellek = onbellek.trendyol
+    // Son yazdığımız/okuduğumuz listeye göre değişiklik yoksa buluta dokunma
+    const degismedi = hizli && bellek && JSON.stringify(trendyolBirlestir(bellek, gelenler, simdi)) === JSON.stringify(bellek)
+    if (degismedi) {
+      ozet.trendyolToplam = bellek.length
+      ozet.trendyolAcik = bellek.filter((s) => ACIK_TRENDYOL.includes(s.statu)).length
+    } else if (mod === 'acik') {
       const r = await b.guncelle('trendyol-siparisler', [], (eski) => trendyolBirlestir(Array.isArray(eski) ? eski : [], gelenler, simdi))
+      onbellek.trendyol = r.yeni
+      if (r.yazildi) ozet.yazilan += 1
       ozet.trendyolYeni = say(r.eski)
       ozet.trendyolToplam = r.yeni.length
       ozet.trendyolAcik = r.yeni.filter((s) => ACIK_TRENDYOL.includes(s.statu)).length
@@ -329,18 +358,24 @@ async function siparisleriYenile({ db, KOK, FieldValue, mod, http = istekAt, sim
   // 2) ikas
   if (ikasAyar && ikasAyar.clientId && ikasAyar.clientSecret) {
     try {
-      const orders = await ikasCek(ikasAyar, http)
+      const tam = !hizli || !onbellek.ikas
+      const orders = await ikasCek(ikasAyar, http, tam ? 20 : 1)
       const say = (eskiListe) => {
         const eskiler = new Set((Array.isArray(eskiListe) ? eskiListe : []).map((o) => o.id))
         return orders.filter((o) => !eskiler.has(o.id)).length
       }
-      ozet.ikasToplam = orders.length
       // ikas bazen boş liste döndürebilir; buluttaki listeyi boşla ezmeyelim
       if (!orders.length) ozet.hatalar.push('ikas boş liste döndü, kaydedilmedi')
-      else if (mod === 'acik') {
-        const r = await b.guncelle('ikas-siparisler', [], () => orders)
+      else if (!tam && JSON.stringify(ikasBirlestir(onbellek.ikas, orders)) === JSON.stringify(onbellek.ikas)) {
+        ozet.ikasToplam = onbellek.ikas.length
+      } else if (mod === 'acik') {
+        const r = await b.guncelle('ikas-siparisler', [], (eski) => (tam ? orders : ikasBirlestir(Array.isArray(eski) ? eski : [], orders)))
+        onbellek.ikas = r.yeni
+        if (r.yazildi) ozet.yazilan += 1
         ozet.ikasYeni = say(r.eski)
+        ozet.ikasToplam = r.yeni.length
       } else {
+        ozet.ikasToplam = orders.length
         ozet.ikasYeni = say(await b.degerOku('ikas-siparisler', []))
       }
     } catch (e) {
@@ -348,14 +383,17 @@ async function siparisleriYenile({ db, KOK, FieldValue, mod, http = istekAt, sim
     }
   }
 
-  await durumRef.set({
-    sonCalisma: simdi,
-    mod,
-    trendyolYeni: ozet.trendyolYeni,
-    ikasYeni: ozet.ikasYeni,
-    hatalar: ozet.hatalar.slice(0, 5)
-  })
+  // Durum belgesi: işin ilk turunda, bir şey yazıldığında ya da hata olduğunda (gereksiz yazmayalım)
+  if (!hizli || ozet.yazilan || ozet.hatalar.length) {
+    await durumRef.set({
+      sonCalisma: simdi,
+      mod,
+      trendyolYeni: ozet.trendyolYeni,
+      ikasYeni: ozet.ikasYeni,
+      hatalar: ozet.hatalar.slice(0, 5)
+    })
+  }
   return ozet
 }
 
-module.exports = { siparisleriYenile, _test: { trendyolBirlestir, trendyolSiparisiCevir, ikasSadelestir } }
+module.exports = { siparisleriYenile, _test: { trendyolBirlestir, trendyolSiparisiCevir, ikasSadelestir, ikasBirlestir } }
