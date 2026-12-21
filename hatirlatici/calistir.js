@@ -87,21 +87,35 @@ async function hatirlat() {
   const gecersizler = new Set()
   let gonderilen = 0
 
+  // Bildirimler üst üste gelmesin: her çalışmada (5 dk) kişi başına EN FAZLA BİR hatırlatma.
+  // Sıra: önce en önemli, sonra en uzun süredir hatırlatılmayan, sonra en eski.
+  const ONEM = { acil: 4, onemli: 3, normal: 2, dusuk: 1 }
+  const EMOJI = { acil: '🔴', onemli: '🟠', normal: '🔵', dusuk: '🟢' }
+  const kisiSirasi = new Map()
+  for (const g of gorevler) {
+    if (!g || !g.id || g.durum !== 'bekliyor' || Number(g.zaman) > simdi) continue
+    const aralik = Math.max(15, Number(g.tekrarDk) || 60) * 60 * 1000
+    const sonGonderim = Number(son[g.id] || 0)
+    if (sonGonderim >= g.zaman && simdi - sonGonderim < aralik - 60 * 1000) continue
+    if (!kisiSirasi.has(g.atananId)) kisiSirasi.set(g.atananId, [])
+    kisiSirasi.get(g.atananId).push({ g, sonGonderim })
+  }
+  for (const [kisiId, liste] of kisiSirasi) {
+    liste.sort((a, b) => (ONEM[b.g.oncelik] || 2) - (ONEM[a.g.oncelik] || 2) || a.sonGonderim - b.sonGonderim || a.g.zaman - b.g.zaman)
+    const { g, sonGonderim } = liste[0]
+    const tekrar = sonGonderim >= g.zaman
+    const kalan = liste.length - 1
+    gonderilen += await gonder(kisiye.get(kisiId), {
+      baslik: (EMOJI[g.oncelik] || '⏰') + ' ' + g.baslik,
+      govde: (tekrar ? 'Hâlâ bekliyor — tamamladıysanız uygulamada işaretleyin. ' : '') + (g.aciklama || `${g.olusturanAd || ''} verdi · ${saatYaz(g.zaman)}`) + (kalan ? ` (sırada ${kalan} görev daha)` : ''),
+      tag: 'gorev-' + g.id,
+      link: ADRES
+    }, gecersizler)
+    son[g.id] = simdi
+  }
+
   for (const g of gorevler) {
     if (!g || !g.id) continue
-    if (g.durum === 'bekliyor' && Number(g.zaman) <= simdi) {
-      const aralik = Math.max(15, Number(g.tekrarDk) || 60) * 60 * 1000
-      const sonGonderim = Number(son[g.id] || 0)
-      if (sonGonderim >= g.zaman && simdi - sonGonderim < aralik - 60 * 1000) continue
-      const tekrar = sonGonderim >= g.zaman
-      gonderilen += await gonder(kisiye.get(g.atananId), {
-        baslik: (g.oncelik === 'acil' ? '🔴 ' : '⏰ ') + g.baslik,
-        govde: (tekrar ? 'Hâlâ bekliyor — tamamladıysanız uygulamada işaretleyin. ' : '') + (g.aciklama || `${g.olusturanAd || ''} verdi · ${saatYaz(g.zaman)}`),
-        tag: 'gorev-' + g.id,
-        link: ADRES
-      }, gecersizler)
-      son[g.id] = simdi
-    }
     // Başkasına verilen görev tamamlanınca veren kişiye haber
     if (g.durum === 'tamamlandi' && g.olusturanId && g.olusturanId !== g.atananId && !tamamBildirildi[g.id] && Number(g.tamamlanma || 0) > simdi - 24 * 3600e3) {
       gonderilen += await gonder(kisiye.get(g.olusturanId), {
