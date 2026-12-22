@@ -84,6 +84,7 @@ async function hatirlat() {
   const durum = (await durumRef.get()).data() || {}
   const son = durum.son || {}
   const tamamBildirildi = durum.tamamBildirildi || {}
+  const baslamaBildirildi = durum.baslamaBildirildi || {}
   const gecersizler = new Set()
   let gonderilen = 0
 
@@ -93,21 +94,22 @@ async function hatirlat() {
   const EMOJI = { acil: '🔴', onemli: '🟠', normal: '🔵', dusuk: '🟢' }
   const kisiSirasi = new Map()
   for (const g of gorevler) {
-    if (!g || !g.id || g.durum !== 'bekliyor' || Number(g.zaman) > simdi) continue
-    const aralik = Math.max(15, Number(g.tekrarDk) || 60) * 60 * 1000
+    if (!g || !g.id || (g.durum !== 'bekliyor' && g.durum !== 'islemde') || Number(g.zaman) > simdi) continue
+    // İşleme alınmış (1. tik) görevler 3 kat seyrek hatırlatılır
+    const aralik = Math.max(15, Number(g.tekrarDk) || 60) * 60 * 1000 * (g.durum === 'islemde' ? 3 : 1)
     const sonGonderim = Number(son[g.id] || 0)
     if (sonGonderim >= g.zaman && simdi - sonGonderim < aralik - 60 * 1000) continue
     if (!kisiSirasi.has(g.atananId)) kisiSirasi.set(g.atananId, [])
     kisiSirasi.get(g.atananId).push({ g, sonGonderim })
   }
   for (const [kisiId, liste] of kisiSirasi) {
-    liste.sort((a, b) => (ONEM[b.g.oncelik] || 2) - (ONEM[a.g.oncelik] || 2) || a.sonGonderim - b.sonGonderim || a.g.zaman - b.g.zaman)
+    liste.sort((a, b) => Number(a.g.durum === 'islemde') - Number(b.g.durum === 'islemde') || (ONEM[b.g.oncelik] || 2) - (ONEM[a.g.oncelik] || 2) || a.sonGonderim - b.sonGonderim || a.g.zaman - b.g.zaman)
     const { g, sonGonderim } = liste[0]
     const tekrar = sonGonderim >= g.zaman
     const kalan = liste.length - 1
     gonderilen += await gonder(kisiye.get(kisiId), {
       baslik: (EMOJI[g.oncelik] || '⏰') + ' ' + g.baslik,
-      govde: (tekrar ? 'Hâlâ bekliyor — tamamladıysanız uygulamada işaretleyin. ' : '') + (g.aciklama || `${g.olusturanAd || ''} verdi · ${saatYaz(g.zaman)}`) + (kalan ? ` (sırada ${kalan} görev daha)` : ''),
+      govde: (g.durum === 'islemde' ? 'İşlemde — bitince uygulamada 2. tiki atın. ' : tekrar ? 'Hâlâ bekliyor — başladıysanız 1. tiki, bitirdiyseniz 2. tiki atın. ' : '') + (g.aciklama || `${g.olusturanAd || ''} verdi · ${saatYaz(g.zaman)}`) + (kalan ? ` (sırada ${kalan} görev daha)` : ''),
       tag: 'gorev-' + g.id,
       link: ADRES
     }, gecersizler)
@@ -116,6 +118,17 @@ async function hatirlat() {
 
   for (const g of gorevler) {
     if (!g || !g.id) continue
+    // Başkasına verilen göreve başlanınca (1. tik) veren kişiye bir kez haber
+    if (g.durum === 'islemde' && g.olusturanId && g.olusturanId !== g.atananId && !baslamaBildirildi[g.id] && Number(g.baslama || 0) > simdi - 24 * 3600e3) {
+      const a1 = Array.isArray(g.asamalar) && g.asamalar[0] ? `1. aşama (${g.asamalar[0]}) yapıldı` : 'işleme aldı'
+      gonderilen += await gonder(kisiye.get(g.olusturanId), {
+        baslik: `▶️ ${g.baslayanAd || g.atananAd} ${a1}`,
+        govde: g.baslik,
+        tag: 'basla-' + g.id,
+        link: ADRES
+      }, gecersizler)
+      baslamaBildirildi[g.id] = simdi
+    }
     // Başkasına verilen görev tamamlanınca veren kişiye haber
     if (g.durum === 'tamamlandi' && g.olusturanId && g.olusturanId !== g.atananId && !tamamBildirildi[g.id] && Number(g.tamamlanma || 0) > simdi - 24 * 3600e3) {
       gonderilen += await gonder(kisiye.get(g.olusturanId), {
@@ -132,7 +145,8 @@ async function hatirlat() {
   const varolan = new Set(gorevler.map((g) => g.id))
   Object.keys(son).forEach((id) => { if (!varolan.has(id)) delete son[id] })
   Object.keys(tamamBildirildi).forEach((id) => { if (!varolan.has(id)) delete tamamBildirildi[id] })
-  await durumRef.set({ son, tamamBildirildi, sonCalisma: simdi })
+  Object.keys(baslamaBildirildi).forEach((id) => { if (!varolan.has(id)) delete baslamaBildirildi[id] })
+  await durumRef.set({ son, tamamBildirildi, baslamaBildirildi, sonCalisma: simdi })
   await gecersizleriSil(gecersizler)
   if (gonderilen) logger.info(`${gonderilen} hatırlatma gönderildi`)
 }
@@ -143,7 +157,7 @@ async function gunlukOzet() {
   const gunSonu = simdi + 15 * 3600e3
   const gecersizler = new Set()
   for (const [kisiId, tokenlar] of kisiye) {
-    const benim = gorevler.filter((g) => g.atananId === kisiId && g.durum === 'bekliyor')
+    const benim = gorevler.filter((g) => g.atananId === kisiId && (g.durum === 'bekliyor' || g.durum === 'islemde'))
     const geciken = benim.filter((g) => g.zaman <= simdi)
     const bugun = benim.filter((g) => g.zaman > simdi && g.zaman <= gunSonu)
     if (!geciken.length && !bugun.length) continue
