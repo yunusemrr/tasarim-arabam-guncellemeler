@@ -235,6 +235,50 @@ async function siparisler() {
   console.log(`Siparişler: ${tur} tur, ${yazilan} kez buluta yazıldı`)
 }
 
+/**
+ * Telefon widget'ı için küçük satış özeti (meta/widget-ozet). Uygulamadaki Özet ekranıyla aynı hesap:
+ * ciro TL, iptal/iade hariç; hazırlanacak = kargoya verilmemiş siparişler. 10 dakikada bir yazılır.
+ */
+const TY_HAZIRLANACAK = ['Created', 'Approved', 'ReadyToShip', 'Picking', 'Invoiced']
+const TY_CIRO_DISI = ['Cancelled', 'UnSupplied', 'Awaiting', 'UnPacked', 'Returned', 'UnDeliveredAndReturned']
+const IK_ACIK = ['UNFULFILLED', 'READY_FOR_SHIPMENT', 'PARTIALLY_FULFILLED', 'PARTIALLY_READY_FOR_SHIPMENT', 'READY_FOR_PICK_UP']
+const IK_KAPALI = ['CANCELLED', 'REFUNDED', 'DRAFT', 'WAITING_UPSELL_ACTION', 'REFUND_REQUESTED']
+const gunTr = (ms) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Istanbul', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms))
+const msYap = (x) => (typeof x === 'number' ? x : Date.parse(x) || 0)
+
+async function widgetOzeti() {
+  const ref = db.doc(`${KOK}/meta/widget-ozet`)
+  const once = (await ref.get()).data()
+  if (once && Date.now() - Number(once.zaman || 0) < 9 * 60e3) return
+  const [ty, ik] = await Promise.all([listeOku('trendyol-siparisler'), listeOku('ikas-siparisler')])
+  const bugun = gunTr(Date.now())
+  const ay = bugun.slice(0, 7)
+  const o = { bugun: { ciro: 0, siparis: 0, trendyol: { ciro: 0, siparis: 0 }, site: { ciro: 0, siparis: 0 } }, ay: { ciro: 0, siparis: 0 }, hazirlanacak: { toplam: 0, trendyol: 0, site: 0 } }
+  for (const s of ty) {
+    if (!s) continue
+    const g = gunTr(Number(s.siparisTarihi) || 0)
+    const sayilir = !TY_CIRO_DISI.includes(s.statu) && (s.paraBirimi || 'TRY') === 'TRY'
+    const tutar = Number(s.toplamTutar) || 0
+    if (sayilir && g.startsWith(ay)) { o.ay.ciro += tutar; o.ay.siparis++ }
+    if (sayilir && g === bugun) { o.bugun.ciro += tutar; o.bugun.siparis++; o.bugun.trendyol.ciro += tutar; o.bugun.trendyol.siparis++ }
+    if (TY_HAZIRLANACAK.includes(s.statu)) { o.hazirlanacak.toplam++; o.hazirlanacak.trendyol++ }
+  }
+  for (const s of ik) {
+    if (!s) continue
+    const g = gunTr(msYap(s.orderedAt))
+    const sayilir = !/cancel|refund|iptal/i.test(String(s.status))
+    const tutar = Number(s.totalFinalPrice) || 0
+    if (sayilir && g.startsWith(ay)) { o.ay.ciro += tutar; o.ay.siparis++ }
+    if (sayilir && g === bugun) { o.bugun.ciro += tutar; o.bugun.siparis++; o.bugun.site.ciro += tutar; o.bugun.site.siparis++ }
+    if (s.paketDurumu && IK_ACIK.includes(s.paketDurumu) && !IK_KAPALI.includes(s.status)) { o.hazirlanacak.toplam++; o.hazirlanacak.site++ }
+  }
+  const yuvarla = (x) => Math.round(x)
+  o.bugun.ciro = yuvarla(o.bugun.ciro); o.bugun.trendyol.ciro = yuvarla(o.bugun.trendyol.ciro); o.bugun.site.ciro = yuvarla(o.bugun.site.ciro); o.ay.ciro = yuvarla(o.ay.ciro)
+  await ref.set({ ...o, gun: bugun, zaman: Date.now() })
+  // Depo herkese açık: kayda yalnızca "yazıldı" yazılır, rakam yazılmaz
+  console.log('Widget özeti yazıldı')
+}
+
 async function main() {
   await hatirlat()
   await metaRaporu(istanbul()).catch((e) => console.error('Meta raporu:', e))
@@ -244,6 +288,7 @@ async function main() {
     const son = (await ref.get()).data()?.gun
     if (son !== t.gun) { await gunlukOzet(); await ref.set({ gun: t.gun, zaman: Date.now() }); console.log('Günlük özet gönderildi') }
   }
+  await widgetOzeti().catch((e) => console.error('Widget özeti:', e.message || e))
   // En sonda: açık modda işin kalan süresi boyunca dakikada bir sipariş çeker
   await siparisler().catch((e) => console.error('Siparişler:', e.message || e))
 }
