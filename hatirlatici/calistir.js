@@ -5,6 +5,7 @@
  *   - Zamanı gelmiş ve tamamlanmamış görevleri, görevin verildiği kişinin telefonlarına bildirir;
  *     "tamamlandı" denene kadar görevdeki aralıkta (varsayılan 60 dk) tekrar eder.
  *   - Personel bir görevi tamamlayınca görevi veren kişiye bir kez haber verir.
+ *   - Sessiz saatler: Türkiye saatiyle 18:00 – 06:30 arası hiçbir görev bildirimi göndermez.
  *   - Türkiye saatiyle 09:00'dan sonraki ilk çalışmada günlük görev özetini gönderir (günde bir kez).
  *   - Türkiye saatiyle 09:30'dan sonra dünün Meta reklam raporunu hazırlar (günde bir kez; bkz. meta-rapor.js).
  *
@@ -87,6 +88,9 @@ async function hatirlat() {
   const baslamaBildirildi = durum.baslamaBildirildi || {}
   const gecersizler = new Set()
   let gonderilen = 0
+  // Sessiz saatler: 18:00 – 06:30 (Türkiye) arası hiç bildirim gitmez
+  const tr = istanbul()
+  const sessiz = tr.saat * 60 + tr.dakika >= 18 * 60 || tr.saat * 60 + tr.dakika < 6 * 60 + 30
 
   // Bildirimler üst üste gelmesin: her çalışmada (5 dk) kişi başına EN FAZLA BİR hatırlatma.
   // Sıra: önce en önemli, sonra en uzun süredir hatırlatılmayan, sonra en eski.
@@ -102,7 +106,7 @@ async function hatirlat() {
     if (!kisiSirasi.has(g.atananId)) kisiSirasi.set(g.atananId, [])
     kisiSirasi.get(g.atananId).push({ g, sonGonderim })
   }
-  for (const [kisiId, liste] of kisiSirasi) {
+  for (const [kisiId, liste] of (sessiz ? [] : kisiSirasi)) {
     liste.sort((a, b) => Number(a.g.durum === 'islemde') - Number(b.g.durum === 'islemde') || (ONEM[b.g.oncelik] || 2) - (ONEM[a.g.oncelik] || 2) || a.sonGonderim - b.sonGonderim || a.g.zaman - b.g.zaman)
     const { g, sonGonderim } = liste[0]
     const tekrar = sonGonderim >= g.zaman
@@ -120,6 +124,7 @@ async function hatirlat() {
     if (!g || !g.id) continue
     // Başkasına verilen göreve başlanınca (1. tik) veren kişiye bir kez haber
     if (g.durum === 'islemde' && g.olusturanId && g.olusturanId !== g.atananId && !baslamaBildirildi[g.id] && Number(g.baslama || 0) > simdi - 24 * 3600e3) {
+      if (sessiz) { baslamaBildirildi[g.id] = simdi; continue } // gece biriktirip sabah yağdırmasın
       const a1 = Array.isArray(g.asamalar) && g.asamalar[0] ? `1. aşama (${g.asamalar[0]}) yapıldı` : 'işleme aldı'
       gonderilen += await gonder(kisiye.get(g.olusturanId), {
         baslik: `▶️ ${g.baslayanAd || g.atananAd} ${a1}`,
@@ -131,6 +136,7 @@ async function hatirlat() {
     }
     // Başkasına verilen görev tamamlanınca veren kişiye haber
     if (g.durum === 'tamamlandi' && g.olusturanId && g.olusturanId !== g.atananId && !tamamBildirildi[g.id] && Number(g.tamamlanma || 0) > simdi - 24 * 3600e3) {
+      if (sessiz) { tamamBildirildi[g.id] = simdi; continue }
       gonderilen += await gonder(kisiye.get(g.olusturanId), {
         baslik: `✅ ${g.tamamlayanAd || g.atananAd} tamamladı`,
         govde: g.baslik,
