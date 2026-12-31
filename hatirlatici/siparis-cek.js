@@ -92,13 +92,17 @@ function satirlariCevir(lines) {
   }))
 }
 
+/** Trendyol orderDate'i GMT+3 saatini UTC gibi gönderiyor (masaüstü: TRENDYOL_SAAT_FARKI_MS) */
+const SAAT_FARKI_MS = 3 * 3600e3
+
 function trendyolSiparisiCevir(p) {
   const ad = [p?.customerFirstName, p?.customerLastName].filter(Boolean).join(' ').trim()
   return {
     paketId: Number(p?.id ?? p?.shipmentPackageId ?? 0),
     siparisNo: String(p?.orderNumber ?? ''),
     musteriAdi: ad || (p?.shipmentAddress?.fullName ?? 'İsimsiz müşteri'),
-    siparisTarihi: Number(p?.orderDate ?? 0),
+    siparisTarihi: p?.orderDate ? Number(p.orderDate) - SAAT_FARKI_MS : 0,
+    tarihDuzeltildi: true,
     sonGuncelleme: Number(p?.lastModifiedDate ?? p?.originShipmentDate ?? p?.orderDate ?? 0),
     brutTutar: Number(p?.packageGrossAmount ?? p?.packageTotalPrice ?? 0),
     statu: String(p?.shipmentPackageStatus ?? p?.status ?? ''),
@@ -106,6 +110,8 @@ function trendyolSiparisiCevir(p) {
     kargoTakipNo: p?.cargoTrackingNumber ? String(p.cargoTrackingNumber) : '',
     kargoTakipLinki: p?.cargoTrackingLink ?? '',
     tahminiTeslimat: p?.estimatedDeliveryEndDate ? Number(p.estimatedDeliveryEndDate) : null,
+    // En geç kargoya teslim anı (gerçek zaman damgası; ek süre tanımlandıysa o geçerli)
+    sonKargolama: Number(p?.extendedAgreedDeliveryDate || p?.agreedDeliveryDate || 0) || null,
     toplamTutar: Number(p?.packageTotalPrice ?? p?.totalPrice ?? 0),
     toplamIndirim: Number(p?.packageTotalDiscount ?? p?.totalDiscount ?? 0),
     paraBirimi: p?.currencyCode ?? 'TRY',
@@ -117,9 +123,9 @@ function trendyolSiparisiCevir(p) {
 }
 
 /** Son 2 günde güncellenen paketler (masaüstündeki otomatik yenilemeyle aynı: durum filtresi yok) */
-async function trendyolMagazaCek(ayar, http, simdi, beklemeMs = 350) {
+async function trendyolMagazaCek(ayar, http, simdi, beklemeMs = 350, gun = 2) {
   const endDate = simdi
-  const startDate = simdi - 2 * 24 * 3600e3
+  const startDate = simdi - gun * 24 * 3600e3 + (gun >= 14 ? 60e3 : 0) // Trendyol en fazla 14 günlük aralık veriyor
   const gorulen = new Map()
   let sayfa = 0, toplamSayfa = 1
   while (sayfa < toplamSayfa && sayfa < 25) {
@@ -129,8 +135,8 @@ async function trendyolMagazaCek(ayar, http, simdi, beklemeMs = 350) {
     const icerik = Array.isArray(data?.content) ? data.content : []
     icerik.forEach((p) => {
       const s = trendyolSiparisiCevir(p)
-      const eski = gorulen.get(s.paketId)
-      if (!eski || s.sonGuncelleme >= eski.sonGuncelleme) gorulen.set(s.paketId, s)
+      const eski = gorulen.get(siparisAnahtari(s))
+      if (!eski || s.sonGuncelleme >= eski.sonGuncelleme) gorulen.set(siparisAnahtari(s), s)
     })
     toplamSayfa = Number(data?.totalPages ?? 1)
     sayfa += 1
@@ -139,17 +145,28 @@ async function trendyolMagazaCek(ayar, http, simdi, beklemeMs = 350) {
   return [...gorulen.values()]
 }
 
+/** Masaüstüyle aynı: paket numarası henüz yoksa sipariş numarasıyla anahtarla */
+function siparisAnahtari(s) { return s.paketId ? `p:${s.paketId}` : `s:${s.magazaId ?? ''}|${s.siparisNo}` }
+
+/** Saati düzeltilmemiş eski kayıtlar (masaüstü: siparisTarihleriniDuzelt) */
+function tarihleriDuzelt(liste) {
+  return liste.map((s) => (s.tarihDuzeltildi ? s : { ...s, siparisTarihi: s.siparisTarihi ? s.siparisTarihi - SAAT_FARKI_MS : 0, tarihDuzeltildi: true }))
+}
+
 function trendyolBirlestir(mevcut, yeni, simdi) {
   const harita = new Map()
-  // Masaüstündeki siparisleriBirlestir ile aynı anahtar: paket numarası
-  const anahtar = (s) => s.paketId
-  mevcut.forEach((s) => harita.set(anahtar(s), s))
+  // Masaüstündeki siparisleriBirlestir ile aynı kurallar
+  const anahtar = siparisAnahtari
+  tarihleriDuzelt(mevcut).forEach((s) => harita.set(anahtar(s), s))
   yeni.forEach((s) => {
     const eski = harita.get(anahtar(s))
     harita.set(anahtar(s), { ...s, magazaId: s.magazaId ?? eski?.magazaId, magazaAdi: s.magazaAdi ?? eski?.magazaAdi })
   })
+  // Paketsiz (Approved) kayıt, paketli hâli gelince atılır; yoksa sipariş iki kez sayılır
+  const paketli = new Set([...harita.values()].filter((s) => s.paketId).map((s) => s.siparisNo))
   const esik = simdi - SAKLA_GUN * 24 * 3600e3
   return [...harita.values()]
+    .filter((s) => s.paketId || !paketli.has(s.siparisNo))
     .filter((s) => !s.siparisTarihi || s.siparisTarihi >= esik)
     .sort((a, b) => b.siparisTarihi - a.siparisTarihi)
 }
@@ -192,13 +209,18 @@ function ikasSadelestir(o) {
   return kayit
 }
 
-async function ikasCek({ clientId, clientSecret }, http, sayfaSiniri = 20) {
+async function ikasToken({ clientId, clientSecret }, http) {
   const t = await http({
     host: 'api.myikas.com', path: '/api/admin/oauth/token', method: 'POST', form: true,
     body: { grant_type: 'client_credentials', client_id: clientId, client_secret: clientSecret }
   })
   if (!t.ok || !t.data?.access_token) throw new Error(`ikas giriş ${t.error || 'anahtar alınamadı'}`)
-  const token = t.data.access_token
+  return t.data.access_token
+}
+
+/** @param {Function} [cevir] sipariş dönüştürücü (varsayılan: masaüstüyle aynı sade biçim) */
+async function ikasCek(ayar, http, sayfaSiniri = 20, cevir = ikasSadelestir) {
+  const token = await ikasToken(ayar, http)
   const sayfalar = async (query) => {
     const orders = []
     for (let page = 1; page <= sayfaSiniri; page += 1) {
@@ -217,7 +239,7 @@ async function ikasCek({ clientId, clientSecret }, http, sayfaSiniri = 20) {
     return { ok: true, orders }
   }
   const a = await sayfalar(IKAS_AYRINTILI)
-  if (a.ok) return a.orders.map(ikasSadelestir)
+  if (a.ok) return a.orders.map(cevir)
   if (!a.sorguHatasi) throw new Error(a.error)
   const s = await sayfalar(IKAS_SADE)
   if (!s.ok) throw new Error(s.error)
@@ -290,7 +312,7 @@ function bulut(db, KOK, FieldValue) {
 
 // ---------- Ana akış ----------
 
-const ACIK_TRENDYOL = ['Created', 'Picking', 'Invoiced']
+const ACIK_TRENDYOL = ['Created', 'Approved', 'ReadyToShip', 'Picking', 'Invoiced']
 
 /**
  * @param {object} o
@@ -322,9 +344,15 @@ async function siparisleriYenile({ db, KOK, FieldValue, mod, http = istekAt, sim
 
   // 1) Trendyol
   const gelenler = []
+  // Son kargolama tarihi sonradan eklendi: eski açık siparişlerde bu alan yoksa bir kez 14 günlük aralıkla çekip tamamla
+  let gun = 2
+  if (!hizli) {
+    const mevcut = await b.degerOku('trendyol-siparisler', [])
+    if (Array.isArray(mevcut) && mevcut.some((s) => ACIK_TRENDYOL.includes(s.statu) && s.sonKargolama === undefined && s.sonGuncelleme > simdi - 13 * 24 * 3600e3)) gun = 14
+  }
   for (const [i, m] of magazalar.entries()) {
     try {
-      const s = await trendyolMagazaCek(m, http, simdi, beklemeMs)
+      const s = await trendyolMagazaCek(m, http, simdi, beklemeMs, gun)
       s.forEach((x) => gelenler.push({ ...x, magazaId: m.id, magazaAdi: m.magazaAdi }))
     } catch (e) {
       ozet.hatalar.push(`Trendyol mağaza ${i + 1}: ${e.message}`)
@@ -396,4 +424,4 @@ async function siparisleriYenile({ db, KOK, FieldValue, mod, http = istekAt, sim
   return ozet
 }
 
-module.exports = { siparisleriYenile, _test: { trendyolBirlestir, trendyolSiparisiCevir, ikasSadelestir, ikasBirlestir } }
+module.exports = { siparisleriYenile, istekAt, bulut, ikasCek, ikasToken, ACIK_TRENDYOL, IKAS_ACIK, _test: { trendyolBirlestir, trendyolSiparisiCevir, ikasSadelestir, ikasBirlestir } }

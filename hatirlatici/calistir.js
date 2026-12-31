@@ -7,10 +7,14 @@
  *   - Personel bir görevi tamamlayınca görevi veren kişiye bir kez haber verir.
  *   - Sessiz saatler: Türkiye saatiyle 18:00 – 06:30 arası hiçbir görev bildirimi göndermez.
  *   - Türkiye saatiyle 09:00'dan sonraki ilk çalışmada günlük görev özetini gönderir (günde bir kez).
+ *   - 09:00, 13:00 ve 16:00'da geciken sipariş alarmı (bkz. gecikme-alarm.js).
+ *   - Trendyol müşteri sorularını çeker, cevap taslağı hazırlar, uygulamada onaylananları gönderir (bkz. musteri-sorulari.js).
+ *   - Uygulamada açıldıysa kargoya çıkan site siparişleri için WhatsApp mesajı gönderir (bkz. whatsapp-kargo.js).
  *   - Türkiye saatiyle 09:30'dan sonra dünün Meta reklam raporunu hazırlar (günde bir kez; bkz. meta-rapor.js).
  *
  * Gerekli GitHub secret: FIREBASE_SERVICE_ACCOUNT (Firebase › Proje ayarları › Hizmet hesapları › Yeni özel anahtar oluştur, JSON'un tamamı)
  * Meta raporu için: META_TOKEN
+ * WhatsApp kargo mesajı için: WHATSAPP_TOKEN
  * Siparişleri sunucuda yenilemek için: hatirlatici/siparis-ayar.json içindeki "mod" (kapali / deneme / acik) — bkz. siparis-cek.js
  */
 const admin = require('firebase-admin')
@@ -21,6 +25,8 @@ admin.initializeApp({ credential: admin.credential.cert(hesap) })
 const db = admin.firestore()
 const logger = { info: console.log }
 const KOK = 'isletmeler/tasarim-arabam'
+const { bulut, istekAt } = require('./siparis-cek')
+const b = bulut(db, KOK, admin.firestore.FieldValue)
 const ADRES = 'https://tasarim-arabam-panel.web.app/gorevler/'
 
 /** Uygulamanın buluttaki bir veri listesini okur (büyük veriler parçalara bölünmüş olabilir) */
@@ -195,7 +201,7 @@ async function metaRaporu(t) {
   const deneme = d.gun === t.gun ? Number(d.deneme || 0) + 1 : 1
   const { metaRaporuOlustur, gunKaydir } = require('./meta-rapor')
   try {
-    const sonuc = await metaRaporuOlustur({ db, KOK, dun: gunKaydir(t.gun, -1), tokenlariOku, kullanicilariOku, gonder, gecersizleriSil })
+    const sonuc = await metaRaporuOlustur({ db, KOK, dun: gunKaydir(t.gun, -1), tokenlariOku, kullanicilariOku, gonder, gecersizleriSil, siteMaliyet: () => require('./site-maliyet').siteMaliyetOzeti({ b, http: istekAt, listeOku }) })
     await ref.set({ gun: t.gun, tamam: true, deneme, sonDeneme: Date.now(), sonuc })
     console.log('Meta raporu hazır:', JSON.stringify(sonuc))
   } catch (e) {
@@ -207,6 +213,24 @@ async function metaRaporu(t) {
 const BASLANGIC = Date.now()
 const bekle = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)))
 
+/** Uygulamada onaylanmış müşteri cevaplarını Trendyol'a gönderir (dakikada bir) */
+async function cevaplariGonder() {
+  const { onaylananlariGonder } = require('./musteri-sorulari')
+  const o = await onaylananlariGonder({ b, http: istekAt }).catch((e) => { console.error('Cevap gönderme:', e.message || e); return null })
+  if (o && (o.gonderilen || o.hata)) console.log(`Müşteri cevapları: ${o.gonderilen} gönderildi, ${o.hata} hata`)
+}
+
+/** Alarm, müşteri soruları ve WhatsApp: biri hata verse de diğerleri çalışır. Kayda yalnızca sayılar yazılır. */
+async function ekIsler() {
+  const ortak = { db, KOK, b, http: istekAt, t: istanbul(), listeOku, tokenlariOku, kullanicilariOku, gonder, gecersizleriSil }
+  const calistir = async (ad, f) => {
+    try { const o = await f(); if (o && !o.atlandi) console.log(`${ad}:`, JSON.stringify(o)) } catch (e) { console.error(`${ad}:`, e.message || e) }
+  }
+  await calistir('Geciken sipariş alarmı', () => require('./gecikme-alarm').gecikmeAlarmi(ortak))
+  await calistir('Müşteri soruları', () => require('./musteri-sorulari').sorulariYenile(ortak))
+  await calistir('WhatsApp', () => require('./whatsapp-kargo').whatsappKargo(ortak))
+}
+
 /**
  * Trendyol ve ikas siparişlerini buluta çeker (bilgisayar kapalıyken de).
  * Açık modda iş boyunca dakikada bir tur atar; iş 5 dakikada bir yeniden başladığı için
@@ -216,7 +240,7 @@ const bekle = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)))
 async function siparisler() {
   let mod = String(process.env.SIPARIS_SUNUCU || '').trim().toLowerCase()
   if (!mod) { try { mod = String(require('./siparis-ayar.json').mod || '').trim().toLowerCase() } catch { mod = '' } }
-  if (mod !== 'deneme' && mod !== 'acik') return
+  if (mod !== 'deneme' && mod !== 'acik') { await cevaplariGonder(); return }
   const { siparisleriYenile } = require('./siparis-cek')
   const bitis = BASLANGIC + 4 * 60e3
   const onbellek = {}
@@ -226,6 +250,7 @@ async function siparisler() {
     const turBasi = Date.now()
     const o = await siparisleriYenile({ db, KOK, FieldValue: admin.firestore.FieldValue, mod, onbellek, hizli: tur > 0 })
       .catch((e) => ({ hatalar: [String(e.message || e)] , trendyolYeni: 0, ikasYeni: 0 }))
+    await cevaplariGonder()
     if (o.atlandi) return
     tur += 1
     yazilan += o.yazilan || 0
@@ -295,6 +320,7 @@ async function main() {
     if (son !== t.gun) { await gunlukOzet(); await ref.set({ gun: t.gun, zaman: Date.now() }); console.log('Günlük özet gönderildi') }
   }
   await widgetOzeti().catch((e) => console.error('Widget özeti:', e.message || e))
+  await ekIsler()
   // En sonda: açık modda işin kalan süresi boyunca dakikada bir sipariş çeker
   await siparisler().catch((e) => console.error('Siparişler:', e.message || e))
 }

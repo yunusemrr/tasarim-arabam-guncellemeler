@@ -104,10 +104,11 @@ async function veriCek(token, hesap, dun) {
   const id = hesap.id // act_...
   const ayBasi = dun.slice(0, 8) + '01'
   const yediGunOnce = gunKaydir(dun, -6)
-  const [gunluk, ay, kampanya] = await Promise.all([
+  const [gunluk, ay, kampanya, kampanya7] = await Promise.all([
     graph(token, `/${id}/insights`, { level: 'account', fields: ALANLAR, time_range: { since: gunKaydir(dun, -13), until: dun }, time_increment: '1', limit: '40' }),
     graph(token, `/${id}/insights`, { level: 'account', fields: ALANLAR, time_range: { since: ayBasi, until: dun } }),
-    graph(token, `/${id}/insights`, { level: 'campaign', fields: 'campaign_id,campaign_name,objective,' + ALANLAR, time_range: { since: dun, until: dun }, limit: '100' })
+    graph(token, `/${id}/insights`, { level: 'campaign', fields: 'campaign_id,campaign_name,objective,' + ALANLAR, time_range: { since: dun, until: dun }, limit: '100' }),
+    graph(token, `/${id}/insights`, { level: 'campaign', fields: 'campaign_id,campaign_name,objective,' + ALANLAR, time_range: { since: yediGunOnce, until: dun }, limit: '100' })
   ])
   const gunler = (gunluk.data || []).map((r) => ({ tarih: r.date_start, ...metrik(r) })).sort((a, b) => a.tarih.localeCompare(b.tarih))
   const bul = (t) => gunler.find((g) => g.tarih === t) || null
@@ -118,10 +119,11 @@ async function veriCek(token, hesap, dun) {
   }
   const son7 = gunler.filter((g) => g.tarih >= yediGunOnce)
   const onceki7 = gunler.filter((g) => g.tarih < yediGunOnce)
-  const kampanyalar = (kampanya.data || [])
+  const kampanyaCevir = (j) => (j.data || [])
     .map((r) => ({ id: r.campaign_id, ad: r.campaign_name, amac: r.objective || '', ...metrik(r) }))
     .filter((k) => k.harcama > 0 || k.gosterim > 0)
     .sort((a, b) => b.harcama - a.harcama)
+  const kampanyalar = kampanyaCevir(kampanya)
   return {
     dun: bul(dun) || metrik({}),
     onceki: bul(gunKaydir(dun, -1)),
@@ -129,7 +131,8 @@ async function veriCek(token, hesap, dun) {
     onceki7: topla(onceki7),
     ay: { ...metrik((ay.data || [])[0] || {}), gunSayisi: Number(dun.slice(8, 10)) },
     gunler: son7.map((g) => ({ tarih: g.tarih, harcama: g.harcama, ciro: g.ciro, satis: g.satis, tiklama: g.tiklama, roas: g.roas })),
-    kampanyalar
+    kampanyalar,
+    kampanyalar7: kampanyaCevir(kampanya7)
   }
 }
 
@@ -210,6 +213,8 @@ async function metaRaporuOlustur(ctx) {
     hesap: { ad: hesap.name, id: hesap.id, paraBirimi: hesap.currency || 'TRY' },
     ...veri
   }
+  // Gerçek kâr için ürün maliyeti oranı; alınamazsa rapor yine çıkar
+  rapor.siteMaliyet = ctx.siteMaliyet ? await ctx.siteMaliyet().catch((e) => { console.error('Site maliyeti hesaplanamadı:', e.message); return null }) : null
   const { yorum, model, hata } = await yorumYaz(db, KOK, rapor)
   rapor.yorum = yorum
   if (model) rapor.model = model
